@@ -80,3 +80,6 @@ git-sheets ─────────── (no dependencies on other two)
 
 ---
 *Consolidated from git-sheets, nustage artifacts, rsf-core (rsf-cli abandoned) — July 2026*
+---
+
+**Contact**: [projects@crombo.dev](mailto:projects@crombo.dev) · **Security**: [Private vulnerability reporting](https://github.com/CromboJambo/tabular-work/security/advisories/new)
