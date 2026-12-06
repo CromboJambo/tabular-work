@@ -16,15 +16,26 @@ fn table_to_typed(table: &rsf::Table) -> rsf::TypedTable {
         row.iter().map(|f| f.value.clone()).collect()
     }).collect();
 
-    // Use Unknown type hint for all columns (simplest conversion)
-    let profiles: Vec<rsf::ColumnProfile> = headers.iter().enumerate().map(|(_, _)| {
+    // Infer type hints from actual column values
+    let profiles: Vec<rsf::ColumnProfile> = headers.iter().enumerate().map(|(col_idx, _)| {
+        let col_values: Vec<&str> = rows.iter()
+            .filter_map(|row| row.get(col_idx).map(|s| s.as_str()))
+            .collect();
+        let type_hint = rsf::detect_type_hint(&col_values).unwrap_or(rsf::TypeHint::Unknown);
+        let null_count = col_values.iter().filter(|v| v.trim().is_empty()).count();
+        let cardinality = col_values.iter().collect::<std::collections::HashSet<_>>().len();
+
         rsf::ColumnProfile {
             total_rows: table.row_count(),
-            null_count: 0,
-            cardinality: 0,
-            is_constant: false,
-            uniqueness_ratio: 1.0,
-            type_hint: rsf::TypeHint::Unknown,
+            null_count,
+            cardinality,
+            is_constant: cardinality == 1,
+            uniqueness_ratio: if table.row_count() > 0 {
+                cardinality as f64 / table.row_count() as f64
+            } else {
+                0.0
+            },
+            type_hint,
         }
     }).collect();
 
@@ -96,6 +107,55 @@ fn cmd_import(path: &str) {
     }
 }
 
+/// Resolve an input reference. If it starts with "@", treat it as a pipeline name:
+/// find the corresponding .nustage.toml in the same directory, resolve its output path,
+/// and run it first if the output doesn't exist yet.
+fn resolve_input(input_ref: &str, current_pipeline_dir: &std::path::Path) -> Result<String, String> {
+    if !input_ref.starts_with('@') {
+        return Ok(input_ref.to_string());
+    }
+
+    let pipeline_name = &input_ref[1..]; // Strip @
+    
+    // Look for the referenced pipeline in the same directory
+    let candidate = current_pipeline_dir.join(format!("{}.nustage.toml", pipeline_name));
+    if !candidate.exists() {
+        return Err(format!("Referenced pipeline not found: {}", candidate.display()));
+    }
+
+    // Load the referenced pipeline to get its output path
+    let upstream = nustage::pipeline::Pipeline::load(&candidate)
+        .map_err(|e| format!("Failed to load referenced pipeline {}: {}", pipeline_name, e))?;
+
+    let output_path = upstream.output.clone().ok_or_else(|| {
+        format!("Referenced pipeline {} has no output defined", pipeline_name)
+    })?;
+
+    // Check if the output already exists
+    if std::path::Path::new(&output_path).exists() {
+        println!("Using existing output from @{}: {}", pipeline_name, output_path);
+        return Ok(output_path);
+    }
+
+    // Output doesn't exist — run the upstream pipeline first
+    println!("Running upstream pipeline @{} ...", pipeline_name);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["run", &candidate.to_string_lossy()])
+        .status()
+        .map_err(|e| format!("Failed to execute upstream pipeline: {}", e))?;
+
+    if !status.success() {
+        return Err(format!("Upstream pipeline @{} failed", pipeline_name));
+    }
+
+    if !std::path::Path::new(&output_path).exists() {
+        return Err(format!("Upstream pipeline @{} did not produce output: {}", pipeline_name, output_path));
+    }
+
+    println!("Upstream @{} complete: {}", pipeline_name, output_path);
+    Ok(output_path)
+}
+
 fn cmd_run(path: &str) {
     let pipeline = match nustage::pipeline::Pipeline::load(Path::new(path)) {
         Ok(p) => p,
@@ -106,10 +166,20 @@ fn cmd_run(path: &str) {
     };
 
     // Determine input file: from pipeline config or CLI arg
-    let input_file = match &pipeline.input {
+    let input_ref = match &pipeline.input {
         Some(f) if !f.is_empty() => f.clone(),
         _ => {
             eprintln!("No input specified in pipeline and no --input argument");
+            return;
+        }
+    };
+
+    // Resolve @pipeline references to actual file paths
+    let pipeline_dir = Path::new(path).parent().unwrap_or(Path::new("."));
+    let input_file = match resolve_input(&input_ref, pipeline_dir) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to resolve input: {}", e);
             return;
         }
     };

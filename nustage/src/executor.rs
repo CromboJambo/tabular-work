@@ -388,9 +388,23 @@ fn as_f64(v: &FieldValue) -> Option<f64> {
     match v {
         FieldValue::Integer(n) => Some(*n as f64),
         FieldValue::Float(f) => Some(*f),
-        FieldValue::Text(s) => s.parse::<f64>().ok(),
+        FieldValue::Text(s) => {
+            // Handle comma thousands separators and accounting-style negatives
+            let cleaned = clean_number_str(s);
+            cleaned.parse::<f64>().ok()
+        }
         _ => None,
     }
+}
+
+/// Clean a numeric string: strip commas, handle "(1,234.56)" → "-1234.56".
+fn clean_number_str(s: &str) -> String {
+    let s = s.trim();
+    if s.starts_with('(') && s.ends_with(')') {
+        let inner: String = s[1..s.len()-1].chars().filter(|&c| c != ',').collect();
+        return format!("-{}", inner);
+    }
+    s.chars().filter(|&c| c != ',').collect()
 }
 
 fn infer_hint(v: &FieldValue) -> rsf::TypeHint {
