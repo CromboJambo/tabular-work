@@ -1,0 +1,17 @@
+name = "warranty-pivot-by-month"
+input = "@warranty-filter"
+output = "../output/warranty_pivot.csv"
+
+[[steps]]
+type = "group-by"
+group_cols = ["Account", "Account Description", "Date"]
+value_col = "Debit (Domestic)"
+agg = "sum"
+
+[[steps]]
+type = "sort-by"
+column = "Account"
+
+[[steps]]
+type = "sort-by"
+column = "Date"

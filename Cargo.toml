@@ -1,12 +1,16 @@
 [workspace]
 members = [
-    "rsf-core",
-    "rsf-cli",
-    "nustage",
-    "git-sheets", "warranty-pipeline", "sro-pivot",
-    "tabular-inspect", "formula-tokenizer", "formula-engine",
+    "crates/rsf-core",
+    "crates/nustage",
+    "crates/formula-engine",
+    "crates/formula-tokenizer",
 ]
-exclude = ["spreadsheet-format", "spreadsheet-turso"]
+exclude = [
+    "experiments/*",
+    "spreadsheet-format",
+    "spreadsheet-turso",
+    "safe-join",
+]
 resolver = "2"
 
 [workspace.package]
@@ -15,10 +19,7 @@ edition = "2024"
 
 # Core Stack:
 # - rsf-core (semantic model for tabular data, no deps)
-# - nustage (pipeline engine, depends on rsf-core optionally)
-# - zed-sheet-lsp (Zed LSP integration, depends on nustage + rsf-core)
-# - git-sheets (version control for spreadsheets, depends on rsf-core)
-# - rsf-cli: removed (abandoned standalone CLI/TUI; being reworked inside rsf-core)
+# - nustage (pipeline engine + CLI, depends on rsf-core)
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

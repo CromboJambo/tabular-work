@@ -1,0 +1,7 @@
+name = "warranty-filter"
+input = "../data/OneDrive_Extracted/ToExcel_GLPostedTransactions - 514_.csv"
+output = "../output/warranty_filtered.csv"
+
+[[steps]]
+type = "filter-rows"
+condition = 'Account >= "51400" AND Account < "51500"'

@@ -1,0 +1,19 @@
+name = "warranty-debit-credit"
+input = "@warranty-filter"
+output = "../output/warranty_debit_credit.csv"
+
+[[steps]]
+type = "group-by"
+group_cols = ["Account", "Account Description", "Date"]
+aggregations = [
+    { col = "Debit (Domestic)", agg = "sum", as = "Total Debits" },
+    { col = "Credit (Domestic)", agg = "sum", as = "Total Credits" },
+]
+
+[[steps]]
+type = "sort-by"
+column = "Account"
+
+[[steps]]
+type = "sort-by"
+column = "Date"

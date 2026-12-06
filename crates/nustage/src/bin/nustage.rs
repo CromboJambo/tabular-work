@@ -62,9 +62,10 @@ fn build_table_loader(pipeline_dir: std::path::PathBuf) -> Box<dyn Fn(&str) -> R
                 Some(p) => p.clone(),
                 None => return Err(format!("Upstream pipeline '{}' has no output defined", name)),
             };
-            if std::path::Path::new(&output_path).exists() {
+            let resolved_output = resolve_pipeline_path(&output_path, &pipeline_dir);
+            if resolved_output.exists() {
                 // Load existing output
-                let path_buf = std::path::PathBuf::from(&output_path);
+                let path_buf = resolved_output;
                 let table = rsf::load_csv(&path_buf)
                     .map_err(|e| format!("Failed to load {}: {}", output_path, e))?;
                 Ok(table_to_typed(&table))
@@ -75,22 +76,23 @@ fn build_table_loader(pipeline_dir: std::path::PathBuf) -> Box<dyn Fn(&str) -> R
                     Some(p) => p.clone(),
                     None => return Err(format!("Upstream pipeline '{}' has no input defined", name)),
                 };
-                let raw_table = rsf::load_csv(&std::path::PathBuf::from(&upstream_input))
+                let upstream_input_path = resolve_pipeline_path(&upstream_input, &pipeline_dir);
+                let raw_table = rsf::load_csv(&upstream_input_path)
                     .map_err(|e| format!("Failed to load upstream input {}: {}", upstream_input, e))?;
                 let typed_input = table_to_typed(&raw_table);
                 
                 match nustage::executor::run_pipeline(&typed_input, &pipeline.steps) {
                     Ok((result, _)) => {
                         // Write intermediate output
-                        if let Some(parent) = std::path::Path::new(&output_path).parent() {
+                        if let Some(parent) = resolved_output.parent() {
                             if !parent.as_os_str().is_empty() {
                                 std::fs::create_dir_all(parent).ok();
                             }
                         }
                         let csv = result.to_csv();
-                        std::fs::write(&output_path, &csv)
-                            .map_err(|e| format!("Failed to write {}: {}", output_path, e))?;
-                        println!("  Upstream complete: {} rows -> {}", result.row_count(), output_path);
+                        std::fs::write(&resolved_output, &csv)
+                            .map_err(|e| format!("Failed to write {}: {}", resolved_output.display(), e))?;
+                        println!("  Upstream complete: {} rows -> {}", result.row_count(), resolved_output.display());
                         Ok(result)
                     }
                     Err((step_idx, err)) => Err(format!(
@@ -99,8 +101,8 @@ fn build_table_loader(pipeline_dir: std::path::PathBuf) -> Box<dyn Fn(&str) -> R
                 }
             }
         } else {
-            // Direct file path
-            let path_buf = std::path::PathBuf::from(ref_str);
+            // Direct file path (resolve relative to pipeline dir)
+            let path_buf = resolve_pipeline_path(ref_str, &pipeline_dir);
             let table = rsf::load_csv(&path_buf)
                 .map_err(|e| format!("Failed to load {}: {}", ref_str, e))?;
             Ok(table_to_typed(&table))
@@ -176,6 +178,17 @@ fn cmd_import(path: &str) {
 /// Resolve an input reference. If it starts with "@", treat it as a pipeline name:
 /// find the corresponding .nustage.toml in the same directory, resolve its output path,
 /// and run it first if the output doesn't exist yet.
+
+/// Resolve a path from a pipeline TOML relative to the pipeline file's directory.
+fn resolve_pipeline_path(path_str: &str, base_dir: &std::path::Path) -> std::path::PathBuf {
+    let p = std::path::Path::new(path_str);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
 fn resolve_input(input_ref: &str, current_pipeline_dir: &std::path::Path) -> Result<String, String> {
     if !input_ref.starts_with('@') {
         return Ok(input_ref.to_string());
@@ -197,10 +210,12 @@ fn resolve_input(input_ref: &str, current_pipeline_dir: &std::path::Path) -> Res
         format!("Referenced pipeline {} has no output defined", pipeline_name)
     })?;
 
-    // Check if the output already exists
-    if std::path::Path::new(&output_path).exists() {
-        println!("Using existing output from @{}: {}", pipeline_name, output_path);
-        return Ok(output_path);
+    let resolved_output = resolve_pipeline_path(&output_path, &candidate.parent().unwrap_or(current_pipeline_dir));
+    if resolved_output.exists() {
+        let canonical = resolved_output.canonicalize()
+            .unwrap_or_else(|_| std::env::current_dir().unwrap().join(&resolved_output));
+        println!("Using existing output from @{}: {}", pipeline_name, canonical.display());
+        return Ok(canonical.to_string_lossy().to_string());
     }
 
     // Output doesn't exist — run the upstream pipeline first
@@ -214,12 +229,14 @@ fn resolve_input(input_ref: &str, current_pipeline_dir: &std::path::Path) -> Res
         return Err(format!("Upstream pipeline @{} failed", pipeline_name));
     }
 
-    if !std::path::Path::new(&output_path).exists() {
-        return Err(format!("Upstream pipeline @{} did not produce output: {}", pipeline_name, output_path));
+    if !resolved_output.exists() {
+        return Err(format!("Upstream pipeline @{} did not produce output: {}", pipeline_name, resolved_output.display()));
     }
 
-    println!("Upstream @{} complete: {}", pipeline_name, output_path);
-    Ok(output_path)
+    let canonical = resolved_output.canonicalize()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap().join(&resolved_output));
+    println!("Upstream @{} complete: {}", pipeline_name, canonical.display());
+    Ok(canonical.to_string_lossy().to_string())
 }
 
 fn cmd_run(path: &str) {
@@ -250,8 +267,14 @@ fn cmd_run(path: &str) {
         }
     };
 
+    let input_path = if std::path::Path::new(&input_file).is_absolute() {
+        std::path::PathBuf::from(&input_file)
+    } else {
+        resolve_pipeline_path(&input_file, pipeline_dir)
+    };
+
     // Load the input CSV and convert to typed table
-    let raw_table = match rsf::load_csv(&std::path::PathBuf::from(&input_file)) {
+    let raw_table = match rsf::load_csv(&input_path) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("Failed to load input {input_file}: {e}");
@@ -285,10 +308,14 @@ fn cmd_run(path: &str) {
             // Write output if specified
             if let Some(output_file) = &pipeline.output {
                 if !output_file.is_empty() {
+                    let out_path = resolve_pipeline_path(output_file, pipeline_dir);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent).ok();
+                    }
                     let csv_content = result.to_csv();
-                    match std::fs::write(Path::new(output_file), csv_content) {
-                        Ok(_) => println!("Output written to: {output_file}"),
-                        Err(e) => eprintln!("Failed to write output {output_file}: {e}"),
+                    match std::fs::write(&out_path, csv_content) {
+                        Ok(_) => println!("Output written to: {}", out_path.display()),
+                        Err(e) => eprintln!("Failed to write output {}: {e}", out_path.display()),
                     }
                 }
             }

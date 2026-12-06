@@ -1,0 +1,18 @@
+name = "warranty-with-vendors"
+input = "../data/OneDrive_Extracted/ToExcel_GLPostedTransactions - 514_.csv"
+output = "../output/warranty_with_vendors.csv"
+
+[[steps]]
+type = "filter-rows"
+condition = 'Account >= "51400" AND Account < "51500"'
+
+[[steps]]
+type = "join"
+table = "../data/test_vendors.csv"
+on = [{ left = "Cust/Vendor", right = "Vendor ID" }]
+how = "left"
+prefix = "vendor_"
+
+[[steps]]
+type = "select-columns"
+columns = ["Date", "Account", "Cust/Vendor", "vendor_Vendor Name", "vendor_Category", "Debit (Domestic)", "Credit (Domestic)"]

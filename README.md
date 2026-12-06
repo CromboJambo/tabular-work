@@ -1,88 +1,118 @@
-# Tabular Work Consolidated Stack
+3. Run it:
+   ```bash
+   nustage run pipelines/my-analysis.nustage.toml
+   ```
 
-Three distinct crates under one workspace: **nustage**, **zed-sheet-lsp**, **git-sheets**. Each maintains its identity but shares ONE repo with unified cargo.toml.
+4. Your result is in `output/my_analysis.csv`. The pipeline TOML is what you commit.
 
-## Architecture (unchanged from docs)
+## Pipeline Reference
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Zed Editor                              │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │           zed-sheet-lsp (Editor Integration)         │  │
-│  │  - Hover, completion, diagnostics for tabular data   │  │
-│  │  - Pipeline-aware code actions                       │  │
-│  └───────────────────────┬───────────────────────────────┘  │
-│                          │ LSP Protocol                     │
-├──────────────────────────┼──────────────────────────────────┤
-│                          ▼                                   │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │           nustage (Intent Engine)                    │  │
-│  │  - Canonical pipeline model                          │  │
-│  │  - Sidecar management (.nustage.json)                │  │
-│  │  - Transformation execution                          │  │
-│  └───────────────────────┬───────────────────────────────┘  │
-│                          │ File System                      │
-├──────────────────────────┼──────────────────────────────────┤
-│                          ▼                                   │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │          git-sheets (History Manager)                │  │
-│  │  - Snapshots of table state                          │  │
-│  │  - Diff computation                                  │  │
-│  │  - Integrity verification                            │  │
-│  └───────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
+### Basic Structure
+
+```toml
+name = "pipeline-name"           # Human-readable name
+input = "../data/file.csv"       # Path relative to THIS file
+output = "../output/result.csv"  # Optional: where to write results
+
+[[steps]]                        # Steps execute in order
+type = "..."
+# step-specific fields...
 ```
 
-## Individual Responsibilities (unchanged)
+### Available Steps
 
-| Concern | Primary Owner | Secondary Consumers | Notes |
-|---------|--------------|---------------------|-------|
-| Pipeline definition semantics | `nustage` | - | Canonical transformation model |
-| Sidecar format & persistence | `nustage` | `zed-sheet-lsp` (read-only) | `.nustage.json` is single source of truth |
-| LSP protocol handling | `zed-sheet-lsp` | - | Zed-specific integration |
-| Hover/completion/diagnostics | `zed-sheet-lsp` | `nustage` (provides data) | Surface `nustage` intent in editor |
-| Snapshots & versioning | `git-sheets` | - | Immutable table state records |
-| Diff computation | `git-sheets` | - | Before/after comparison |
-| Integrity hashing | `git-sheets` | - | SHA-256 verification |
-
-## Dependencies (unchanged)
-
-```
-zed-sheet-lsp ────────┐
-                      ├──→ nustage (library dependency)
-git-sheets ───────────┘
-
-nustage ────────────── (no dependencies on other two)
-git-sheets ─────────── (no dependencies on other two)
+**filter-rows**: Keep rows matching a condition
+```toml
+type = "filter-rows"
+condition = 'Account >= "51400" AND Account < "51500"'
 ```
 
-**Key rule:** `nustage` and `git-sheets` have no mutual dependencies. They compose at the workflow level.
+**select-columns**: Pick specific columns
+```toml
+type = "select-columns"
+columns = ["Date", "Account", "Debit (Domestic)"]
+```
 
-## Workspace Members
+**sort-by**: Order rows
+```toml
+type = "sort-by"
+column = "Date"
+descending = false
+```
 
-- **src/nustage**: Pipeline engine (TOML config from zellij-tile, JSON fixtures removed as stale refs)
-- **src/zed-sheet-lsp**: Zed LSP integration (will need to be created/filled with actual code)
-- **src/git-sheets**: History manager (copied from original repo: cli, core, diff, hash libs)
-- **rsf-core**: Semantic model for tabular data (pure library; the old rsf-cli TUI/CLI was abandoned and is being reworked here)
+**group-by**: Aggregate with one or more metrics
+```toml
+type = "group-by"
+group_cols = ["Account", "Date"]
+aggregations = [
+    { col = "Debit (Domestic)", agg = "sum", as = "Total Debits" },
+    { col = "Credit (Domestic)", agg = "sum", as = "Total Credits" },
+]
+```
+Aggregations: `sum`, `count`, `min`, `max`, `avg`
 
-## Migration Status
+**join**: Combine with another table
+```toml
+type = "join"
+table = "../data/vendors.csv"       # or "@other-pipeline"
+on = [{ left = "Vendor ID", right = "ID" }]  # array required
+how = "left"                        # inner | left | right | full
+prefix = "vendor_"                  # optional: avoid column name collisions
+```
 
-✅ Documentation transferred into tabular-work/git-sheets/docs  
-✅ git-sheets sub-crates moved under workspace  
-✅ nustage artifacts (zellij-tile config) moved under workspace  
-⚠️ zed-sheet-lsp code still needs to be created (the JSON fixture was stale, no actual LSP repo exists)
+**add-column**: Compute a new field
+```toml
+type = "add-column"
+name = "Net Amount"
+expression = 'Debit - Credit'
+```
 
-## Next Steps
+### Pipeline Chaining
 
-1. Create src/zed-sheet-lsp with real LSP code
-2. Add cargo test --workspace integration tests as described in docs/integration/AUDIT.md
-3. Document workflows under tabular-work/docs/workflows.md
+Reference another pipeline's output as input:
+```toml
+input = "@warranty-filter"   # Runs warranty-filter first if needed
+```
 
----
-*Consolidated from git-sheets, nustage artifacts, rsf-core (rsf-cli abandoned) — July 2026*
+Each pipeline stays a pure function. Chaining is composition — no hidden state.
+
+### Path Resolution
+
+All paths in pipeline TOMLs are **relative to the pipeline file itself**:
+- `../data/file.csv` → `data/file.csv` (one level up from pipelines/)
+- `../output/result.csv` → `output/result.csv`
+- `@name` → sibling pipeline `name.nustage.toml` in the same directory
+
+This means you can move the entire workspace and everything still works.
+
+## CLI Commands
+
+```bash
+nustage import <file>          # Inspect a data file (columns, types, sample rows)
+nustage run <pipeline.toml>    # Execute a pipeline
+nustage preview <pipeline.toml>  # Show first N rows without writing output
+```
+
+## Design Principles
+
+1. **The transformation chain is the versioned object** — commit the TOML, not the CSV
+2. **Full f64 precision** through computation; rounding only at explicit output formatting
+3. **Type system tracks what something IS** (Float, Text, Date); linters/formatters decide how to DISPLAY it
+4. **No data ownership** — the tool facilitates reasoning about external data without claiming stewardship
+5. **Transparent by default** — every step is visible, inspectable, and reproducible
+
+## Distribution
+
+```bash
+cargo install nustage
+```
+
+That's the onboarding path. Rust toolchain required. No binaries to download, no cloud services, no telemetry.
+
 ---
 
 **Contact**: [projects@crombo.dev](mailto:projects@crombo.dev) · **Security**: [Private vulnerability reporting](https://github.com/CromboJambo/tabular-work/security/advisories/new)
+
 ## Discussions
 
 Discussions open when there is enough signal from users to justify the thread. If you have a use case that does not fit an issue, or want to explore a feature direction before committing to it, say so — that is how threads start.

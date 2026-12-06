@@ -1,10 +1,15 @@
+# Build artifacts
 target/
-Cargo.lock
+
+# User data (non-tracked, each user provides their own)
+data/
+
+# Pipeline outputs (generated, reproducible from pipelines/)
+output/
+
+# Legacy (pre-refactor paths)
 DATA/
-git-sheets/docs/examples/JOB_ORDERS_TO_CLOSE/JOBS_TO_CLOSE_WB.csv
 OUTPUT/
 
-# Abandoned experiments
-spreadsheet-format/
-spreadsheet-turso/
-docs/
+# Abandoned experiments (kept in repo for reference)
+experiments/

@@ -1,0 +1,16 @@
+
+name = "warranty-expense-monthly"
+input = "../data/OneDrive_Extracted/ToExcel_GLPostedTransactions - 514_.csv"
+output = "../output/warranty_expense_monthly.csv"
+
+[[steps]]
+type = "filter-rows"
+condition = 'Account.starts_with("514")'
+
+[[steps]]
+type = "select-columns"
+columns = ["Date", "Account Description", "Account", "Debit (Domestic)", "Credit (Domestic)"]
+
+[[steps]]
+type = "sort-by"
+column = "Date"

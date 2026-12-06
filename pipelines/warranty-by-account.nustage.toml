@@ -1,0 +1,14 @@
+
+name = "warranty-by-account"
+input = "../data/OneDrive_Extracted/ToExcel_GLPostedTransactions - 514_.csv"
+output = "../output/warranty_by_account.csv"
+
+[[steps]]
+type = "filter-rows"
+condition = 'Account >= "51400" AND Account < "51500"'
+
+[[steps]]
+type = "group-by"
+group_cols = ["Account", "Account Description"]
+value_col = "Debit (Domestic)"
+agg = "sum"

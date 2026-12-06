@@ -1,0 +1,23 @@
+name = "warranty-vendor-reconciliation"
+input = "@warranty-filter"
+output = "../output/warranty_vendor_recon.csv"
+
+[[steps]]
+type = "join"
+table = "../data/test_vendors.csv"
+on = [{ left = "Cust/Vendor", right = "Vendor ID" }]
+how = "inner"
+prefix = "vendor_"
+
+[[steps]]
+type = "group-by"
+group_cols = ["vendor_Vendor Name", "vendor_Category"]
+aggregations = [
+    { col = "Debit (Domestic)", agg = "sum", as = "Total Debits" },
+    { col = "Credit (Domestic)", agg = "sum", as = "Total Credits" },
+]
+
+[[steps]]
+type = "sort-by"
+column = "Total Debits"
+direction = "desc"

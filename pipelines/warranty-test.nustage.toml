@@ -1,0 +1,16 @@
+
+name = "warranty-expense-test"
+input = "../data/OneDrive_Extracted/ToExcel_GLPostedTransactions - 514_.csv"
+output = "../output/warranty_test.csv"
+
+[[steps]]
+type = "filter-rows"
+condition = 'Account >= "51400" AND Account < "51500"'
+
+[[steps]]
+type = "select-columns"
+columns = ["Date", "Account Description", "Account"]
+
+[[steps]]
+type = "sort-by"
+column = "Date"
