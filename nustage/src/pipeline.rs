@@ -9,6 +9,18 @@ use std::path::Path;
 
 /// A single transformation operation. The atom that gets committed,
 /// branched, and rebased.
+/// A single aggregation specification for group-by.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AggregationSpec {
+    /// Source column to aggregate.
+    pub col: String,
+    /// Aggregation function: sum, count, min, max, avg.
+    pub agg: String,
+    /// Optional custom output column name (defaults to "{col}_{agg}").
+    #[serde(rename = "as", default)]
+    pub as_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Step {
@@ -21,11 +33,16 @@ pub enum Step {
         name: String,
         expr: String,
     },
-    /// Group rows by `group_cols`, aggregating `value_col` with `agg`.
+    /// Group rows by `group_cols`, applying one or more aggregations.
+    /// Supports both single (value_col/agg) and multiple (aggregations) formats.
     GroupBy {
         group_cols: Vec<String>,
-        value_col: String,
-        agg: String,
+        #[serde(default)]
+        value_col: Option<String>,
+        #[serde(default)]
+        agg: Option<String>,
+        #[serde(default)]
+        aggregations: Option<Vec<AggregationSpec>>,
     },
     /// Rename a column.
     RenameColumn {

@@ -34,6 +34,8 @@ pub enum StepError {
     InvalidPredicate(String),
     /// An aggregation function is not supported.
     UnknownAgg(String),
+    /// The step configuration is invalid (missing required fields, etc.).
+    InvalidStep(String),
 }
 
 impl std::fmt::Display for StepError {
@@ -48,6 +50,7 @@ impl std::fmt::Display for StepError {
             StepError::ExprParse(s) => write!(f, "expression parse error: {s}"),
             StepError::InvalidPredicate(s) => write!(f, "invalid predicate: {s}"),
             StepError::UnknownAgg(s) => write!(f, "unknown aggregation: {s}"),
+            StepError::InvalidStep(s) => write!(f, "invalid step configuration: {s}"),
         }
     }
 }
@@ -72,7 +75,26 @@ pub fn apply_step(table: &TypedTable, step: &Step) -> Result<StepResult, StepErr
             group_cols,
             value_col,
             agg,
-        } => group_by(table, group_cols, value_col, agg)?,
+            aggregations,
+        } => {
+            // Resolve to a list of (col, agg, output_name) specs
+            let specs: Vec<(String, String, String)> = match &aggregations {
+                Some(specs) => specs.iter().map(|s| {
+                    let name = s.as_name.clone().unwrap_or_else(|| format!("{}_{}", s.col, s.agg));
+                    (s.col.clone(), s.agg.to_lowercase(), name)
+                }).collect(),
+                None => {
+                    let vc = value_col.clone().ok_or_else(|| StepError::InvalidStep(
+                        "group-by requires either 'aggregations' or 'value_col'".to_string()
+                    ))?;
+                    let a = agg.clone().ok_or_else(|| StepError::InvalidStep(
+                        "group-by requires either 'aggregations' or 'agg'".to_string()
+                    ))?;
+                    vec![(vc.clone(), a.to_lowercase(), format!("{}_{}", vc, a.to_lowercase()))]
+                }
+            };
+            group_by_multi(table, &group_cols, &specs)?
+        },
         Step::RenameColumn { from, to } => rename_column(table, from, to)?,
         Step::SelectColumns { columns } => select_columns(table, columns)?,
         Step::DropColumns { columns } => drop_columns(table, columns)?,
@@ -503,6 +525,106 @@ fn group_by(
         out_row.push(FieldValue::Float(agg_val));
         out.rows.push(out_row);
     }
+    Ok(out)
+}
+
+/// Group rows by columns, applying multiple aggregations.
+fn group_by_multi(
+    table: &TypedTable,
+    group_cols: &[String],
+    specs: &[(String, String, String)],  // (col, agg, output_name)
+) -> Result<TypedTable, StepError> {
+    let names = headers(table);
+    
+    // Validate all columns exist
+    for gc in group_cols {
+        if !names.contains(gc) {
+            return Err(StepError::ColumnNotFound {
+                column: gc.clone(),
+                available: available(table),
+            });
+        }
+    }
+    for (col, agg, _) in specs {
+        if !names.contains(&col.to_string()) {
+            return Err(StepError::ColumnNotFound {
+                column: col.clone(),
+                available: available(table),
+            });
+        }
+        if !matches!(agg.as_str(), "sum" | "count" | "min" | "max" | "avg") {
+            return Err(StepError::UnknownAgg(agg.clone()));
+        }
+    }
+
+    // Group rows by the concatenated group-column string, preserving first-seen order.
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, row) in table.rows.iter().enumerate() {
+        let key: String = group_cols
+            .iter()
+            .map(|gc| {
+                let idx = table.find_column(gc).unwrap();
+                row.get(idx).map(|v| v.as_str()).unwrap_or_else(|| "NULL".to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\x1f");
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(i);
+    }
+
+    // Build output table with group columns + one column per aggregation
+    let mut out = TypedTable::new();
+    for gc in group_cols {
+        let src = table.find_column(gc).unwrap();
+        out.columns.push(table.columns[src].clone());
+    }
+    for (_, _, name) in specs {
+        out.columns.push(rsf::Column::new(name.clone(), rsf::TypeHint::Float));
+    }
+
+    // Pre-resolve column indices
+    let value_indices: Vec<usize> = specs.iter()
+        .map(|(col, _, _)| table.find_column(col).unwrap())
+        .collect();
+
+    for key in &order {
+        let indices = &groups[key];
+        let mut out_row: Vec<FieldValue> = Vec::new();
+        
+        // Group columns (take from first row in group)
+        for gc in group_cols {
+            let idx = table.find_column(gc).unwrap();
+            out_row.push(table.rows[indices[0]].get(idx).cloned().unwrap_or(FieldValue::Null));
+        }
+        
+        // Aggregations
+        for (spec_idx, (_, agg, _)) in specs.iter().enumerate() {
+            let vals: Vec<f64> = indices
+                .iter()
+                .filter_map(|&i| {
+                    table.rows[i]
+                        .get(value_indices[spec_idx])
+                        .and_then(|v| as_f64(v))
+                })
+                .collect();
+            
+            let agg_val = match agg.as_str() {
+                "count" => indices.len() as f64,
+                "sum" if !vals.is_empty() => vals.iter().sum(),
+                "min" if !vals.is_empty() => *vals.iter().min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap(),
+                "max" if !vals.is_empty() => *vals.iter().max_by(|a, b| a.partial_cmp(b).unwrap()).unwrap(),
+                "avg" if !vals.is_empty() => vals.iter().sum::<f64>() / vals.len() as f64,
+                _ => 0.0,
+            };
+            out_row.push(FieldValue::Float(agg_val));
+        }
+        
+        out.rows.push(out_row);
+    }
+
     Ok(out)
 }
 
