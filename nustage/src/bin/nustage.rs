@@ -42,6 +42,72 @@ fn table_to_typed(table: &rsf::Table) -> rsf::TypedTable {
     rsf::TypedTable::from_untyped(&headers, &rows, &profiles)
 }
 
+/// Build a table loader that supports both file paths and @pipeline references.
+fn build_table_loader(pipeline_dir: std::path::PathBuf) -> Box<dyn Fn(&str) -> Result<rsf::TypedTable, String> + Send + Sync> {
+    Box::new(move |ref_str: &str| {
+        if ref_str.starts_with('@') {
+            // Resolve @pipeline-name to its output file
+            let name = ref_str.trim_start_matches('@');
+            let pipeline_path = pipeline_dir.join(format!("{}.nustage.toml", name));
+            if !pipeline_path.exists() {
+                return Err(format!("Pipeline not found: {}", pipeline_path.display()));
+            }
+            let toml_str = std::fs::read_to_string(&pipeline_path)
+                .map_err(|e| format!("Failed to read {}: {}", pipeline_path.display(), e))?;
+            let pipeline: nustage::pipeline::Pipeline = toml::from_str(&toml_str)
+                .map_err(|e| format!("Failed to parse {}: {}", pipeline_path.display(), e))?;
+            
+            // Check if output already exists
+            let output_path = match &pipeline.output {
+                Some(p) => p.clone(),
+                None => return Err(format!("Upstream pipeline '{}' has no output defined", name)),
+            };
+            if std::path::Path::new(&output_path).exists() {
+                // Load existing output
+                let path_buf = std::path::PathBuf::from(&output_path);
+                let table = rsf::load_csv(&path_buf)
+                    .map_err(|e| format!("Failed to load {}: {}", output_path, e))?;
+                Ok(table_to_typed(&table))
+            } else {
+                // Run the upstream pipeline first
+                println!("  Running upstream pipeline: {}", name);
+                let upstream_input = match &pipeline.input {
+                    Some(p) => p.clone(),
+                    None => return Err(format!("Upstream pipeline '{}' has no input defined", name)),
+                };
+                let raw_table = rsf::load_csv(&std::path::PathBuf::from(&upstream_input))
+                    .map_err(|e| format!("Failed to load upstream input {}: {}", upstream_input, e))?;
+                let typed_input = table_to_typed(&raw_table);
+                
+                match nustage::executor::run_pipeline(&typed_input, &pipeline.steps) {
+                    Ok((result, _)) => {
+                        // Write intermediate output
+                        if let Some(parent) = std::path::Path::new(&output_path).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent).ok();
+                            }
+                        }
+                        let csv = result.to_csv();
+                        std::fs::write(&output_path, &csv)
+                            .map_err(|e| format!("Failed to write {}: {}", output_path, e))?;
+                        println!("  Upstream complete: {} rows -> {}", result.row_count(), output_path);
+                        Ok(result)
+                    }
+                    Err((step_idx, err)) => Err(format!(
+                        "Upstream pipeline '{}' failed at step {}: {}", name, step_idx + 1, err
+                    )),
+                }
+            }
+        } else {
+            // Direct file path
+            let path_buf = std::path::PathBuf::from(ref_str);
+            let table = rsf::load_csv(&path_buf)
+                .map_err(|e| format!("Failed to load {}: {}", ref_str, e))?;
+            Ok(table_to_typed(&table))
+        }
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -199,8 +265,12 @@ fn cmd_run(path: &str) {
     println!("Steps: {}", pipeline.steps.len());
     println!();
 
+    // Build table loader for join steps (supports @pipeline refs and file paths)
+    let loader_pipeline_dir = Path::new(path).parent().unwrap_or(Path::new(".")).to_path_buf();
+    let loader = build_table_loader(loader_pipeline_dir);
+
     // Execute the pipeline
-    match nustage::executor::run_pipeline(&table, &pipeline.steps) {
+    match nustage::executor::run_pipeline_with_loader(&table, &pipeline.steps, &*loader) {
         Ok((result, ledger)) => {
             println!("Pipeline completed successfully");
             println!("Final result: {} rows", result.row_count());

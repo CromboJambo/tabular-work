@@ -7,7 +7,7 @@
 use rsf::expr::Expr;
 use rsf::{Column, FieldValue, TypedTable};
 
-use crate::pipeline::Step;
+use crate::pipeline::{JoinKey, Step};
 use crate::topology::TopologySignature;
 
 /// Result of executing one step.
@@ -66,7 +66,7 @@ fn available(table: &TypedTable) -> Vec<String> {
 }
 
 /// Apply a single step to a table.
-pub fn apply_step(table: &TypedTable, step: &Step) -> Result<StepResult, StepError> {
+pub fn apply_step_with_loader(table: &TypedTable, step: &Step, load_table: &TableLoader) -> Result<StepResult, StepError> {
     let rows_in = table.row_count();
     let out = match step {
         Step::FilterRows { condition } => filter_rows(table, condition)?,
@@ -100,6 +100,10 @@ pub fn apply_step(table: &TypedTable, step: &Step) -> Result<StepResult, StepErr
         Step::DropColumns { columns } => drop_columns(table, columns)?,
         Step::SortBy { column, desc } => sort_by(table, column, *desc)?,
         Step::RemoveDuplicates => remove_duplicates(table),
+        Step::Join { table: join_path, on, how, prefix } => {
+            let right_table = load_table(join_path).map_err(|e| StepError::InvalidStep(e))?;
+            join_tables(table, &right_table, on, how, prefix.as_deref())?
+        },
     };
     let rows_out = out.row_count();
     let topology = TopologySignature::derive(&headers(&out), &to_raw(&out));
@@ -628,6 +632,153 @@ fn group_by_multi(
     Ok(out)
 }
 
+/// Join two tables on one or more key columns.
+fn join_tables(
+    left: &TypedTable,
+    right: &TypedTable,
+    on: &[JoinKey],
+    how: &str,
+    prefix: Option<&str>,
+) -> Result<TypedTable, StepError> {
+    let how = how.to_lowercase();
+    if !matches!(how.as_str(), "inner" | "left" | "right" | "full") {
+        return Err(StepError::InvalidStep(format!("unknown join type: {}", how)));
+    }
+
+    // Resolve left and right key column indices
+    let left_keys: Vec<usize> = on.iter().map(|k| match k {
+        JoinKey::Single(name) => left.find_column(name).ok_or_else(|| StepError::ColumnNotFound {
+            column: name.to_string(),
+            available: headers(left),
+        }),
+        JoinKey::Paired { left: l, .. } => left.find_column(l).ok_or_else(|| StepError::ColumnNotFound {
+            column: l.to_string(),
+            available: headers(left),
+        }),
+    }).collect::<Result<Vec<_>, _>>()?;
+
+    let right_keys: Vec<usize> = on.iter().map(|k| match k {
+        JoinKey::Single(name) => right.find_column(name).ok_or_else(|| StepError::ColumnNotFound {
+            column: name.to_string(),
+            available: headers(right),
+        }),
+        JoinKey::Paired { right: r, .. } => right.find_column(r).ok_or_else(|| StepError::ColumnNotFound {
+            column: r.to_string(),
+            available: headers(right),
+        }),
+    }).collect::<Result<Vec<_>, _>>()?;
+
+    // Build index on right table for fast lookup
+    let mut right_index: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, row) in right.rows.iter().enumerate() {
+        let key: String = right_keys.iter()
+            .map(|&k| row.get(k).map(|v| v.as_str()).unwrap_or_else(|| "NULL".to_string()))
+            .collect::<Vec<_>>()
+            .join("\x1f");
+        right_index.entry(key).or_default().push(i);
+    }
+
+    // Determine output columns: all left columns + right columns (excluding join keys from right, unless prefixed)
+    let mut out_cols: Vec<rsf::Column> = left.columns.clone();
+    let prefix_str = prefix.unwrap_or("");
+    
+    // Right columns to include (skip the key columns on the right side)
+    let right_key_names: Vec<String> = on.iter().map(|k| match k {
+        JoinKey::Single(name) => name.clone(),
+        JoinKey::Paired { right: r, .. } => r.clone(),
+    }).collect();
+
+    for (i, col) in right.columns.iter().enumerate() {
+        if right_key_names.contains(&col.name) && prefix_str.is_empty() {
+            continue; // Skip duplicate key column from right
+        }
+        let new_name = if prefix_str.is_empty() {
+            col.name.clone()
+        } else {
+            format!("{}{}", prefix_str, col.name)
+        };
+        out_cols.push(rsf::Column::new(&new_name, col.field_type.clone()));
+    }
+
+    // Map right column indices to output positions
+    let mut right_col_map: Vec<(usize, usize)> = Vec::new(); // (right_idx, out_idx)
+    let mut out_idx = left.columns.len();
+    for (i, col) in right.columns.iter().enumerate() {
+        if right_key_names.contains(&col.name) && prefix_str.is_empty() {
+            continue;
+        }
+        right_col_map.push((i, out_idx));
+        out_idx += 1;
+    }
+
+    let mut out = TypedTable::new();
+    out.columns = out_cols;
+
+    // Track which right rows were matched (for right/full joins)
+    let mut right_matched = vec![false; right.rows.len()];
+
+    for (li, lrow) in left.rows.iter().enumerate() {
+        let key: String = left_keys.iter()
+            .map(|&k| lrow.get(k).map(|v| v.as_str()).unwrap_or_else(|| "NULL".to_string()))
+            .collect::<Vec<_>>()
+            .join("\x1f");
+
+        let matches = right_index.get(&key);
+        
+        match matches {
+            Some(r_indices) => {
+                for &ri in r_indices {
+                    right_matched[ri] = true;
+                    let mut out_row: Vec<FieldValue> = lrow.clone();
+                    for &(r_idx, o_idx) in &right_col_map {
+                        let val = right.rows[ri].get(r_idx).cloned().unwrap_or(FieldValue::Null);
+                        // Insert at correct position (out_row may be shorter than out_cols if we're appending)
+                        while out_row.len() <= o_idx {
+                            out_row.push(FieldValue::Null);
+                        }
+                        out_row[o_idx] = val;
+                    }
+                    out.rows.push(out_row);
+                }
+            }
+            None => {
+                if how == "inner" {
+                    continue; // Skip left rows with no match in inner join
+                }
+                // Left/right/full: include left row with nulls for right columns
+                let mut out_row: Vec<FieldValue> = lrow.clone();
+                while out_row.len() < out.columns.len() {
+                    out_row.push(FieldValue::Null);
+                }
+                out.rows.push(out_row);
+            }
+        }
+    }
+
+    // For right/full joins: include unmatched right rows
+    if how == "right" || how == "full" {
+        for (ri, rrow) in right.rows.iter().enumerate() {
+            if right_matched[ri] {
+                continue;
+            }
+            let mut out_row: Vec<FieldValue> = vec![FieldValue::Null; left.columns.len()];
+            for &(r_idx, o_idx) in &right_col_map {
+                let val = rrow.get(r_idx).cloned().unwrap_or(FieldValue::Null);
+                while out_row.len() <= o_idx {
+                    out_row.push(FieldValue::Null);
+                }
+                out_row[o_idx] = val;
+            }
+            while out_row.len() < out.columns.len() {
+                out_row.push(FieldValue::Null);
+            }
+            out.rows.push(out_row);
+        }
+    }
+
+    Ok(out)
+}
+
 fn rename_column(table: &TypedTable, from: &str, to: &str) -> Result<TypedTable, StepError> {
     let mut out = table.clone();
     match out.columns.iter_mut().find(|c| c.name == from) {
@@ -711,14 +862,44 @@ fn remove_duplicates(table: &TypedTable) -> TypedTable {
 
 /// Execute a full pipeline over an initial table, returning the final table
 /// and the per-step ledger.
+/// Load a table from a path or pipeline reference.
+pub type TableLoader = dyn Fn(&str) -> Result<TypedTable, String> + Send + Sync;
+
 pub fn run_pipeline(
     table: &TypedTable,
     steps: &[Step],
 ) -> Result<(TypedTable, Vec<StepResult>), (usize, StepError)> {
+    // Default loader: only supports direct file paths
+    let loader: Box<TableLoader> = Box::new(|path: &str| {
+        if path.starts_with('@') {
+            return Err("Pipeline references (@name) not supported with default loader".to_string());
+        }
+        load_table_from_path(path)
+    });
+    run_pipeline_with_loader(table, steps, &*loader)
+}
+
+/// Backward-compatible wrapper for apply_step (used by rebase module).
+/// Uses a default file-only loader.
+pub fn apply_step(table: &TypedTable, step: &Step) -> Result<StepResult, StepError> {
+    let loader: Box<TableLoader> = Box::new(|path: &str| {
+        if path.starts_with('@') {
+            return Err("Pipeline references (@name) not supported with default loader".to_string());
+        }
+        load_table_from_path(path)
+    });
+    apply_step_with_loader(table, step, &*loader)
+}
+
+pub fn run_pipeline_with_loader(
+    table: &TypedTable,
+    steps: &[Step],
+    load_table: &TableLoader,
+) -> Result<(TypedTable, Vec<StepResult>), (usize, StepError)> {
     let mut current = table.clone();
     let mut ledger = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
-        match apply_step(&current, step) {
+        match apply_step_with_loader(&current, step, load_table) {
             Ok(res) => {
                 current = res.table.clone();
                 ledger.push(res);
@@ -729,10 +910,46 @@ pub fn run_pipeline(
     Ok((current, ledger))
 }
 
+/// Load a TypedTable from a CSV/TSV file path with type detection.
+fn load_table_from_path(path: &str) -> Result<TypedTable, String> {
+    let path_buf = std::path::PathBuf::from(path);
+    let table = rsf::load_csv(&path_buf).map_err(|e| format!("Failed to load {}: {}", path, e))?;
+    
+    let headers: Vec<String> = table.headers().iter().map(|h| h.value.clone()).collect();
+    let rows: Vec<Vec<String>> = table.rows().iter().map(|row| {
+        row.iter().map(|f| f.value.clone()).collect()
+    }).collect();
+
+    // Infer type hints from actual column values
+    let profiles: Vec<rsf::ColumnProfile> = headers.iter().enumerate().map(|(col_idx, _)| {
+        let col_values: Vec<&str> = rows.iter()
+            .filter_map(|row| row.get(col_idx).map(|s| s.as_str()))
+            .collect();
+        let type_hint = rsf::detect_type_hint(&col_values).unwrap_or(rsf::TypeHint::Unknown);
+        let null_count = col_values.iter().filter(|v| v.trim().is_empty()).count();
+        let cardinality = col_values.iter().collect::<std::collections::HashSet<_>>().len();
+
+        rsf::ColumnProfile {
+            total_rows: table.row_count(),
+            null_count,
+            cardinality,
+            is_constant: cardinality == 1,
+            uniqueness_ratio: if table.row_count() > 0 {
+                cardinality as f64 / table.row_count() as f64
+            } else {
+                0.0
+            },
+            type_hint,
+        }
+    }).collect();
+
+    Ok(rsf::TypedTable::from_untyped(&headers, &rows, &profiles))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Step;
+    use crate::pipeline::{JoinKey, Step};
     use crate::rebase::build_typed;
 
     /// Three order rows: qty * price = 200, 150, 250.

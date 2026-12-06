@@ -9,6 +9,17 @@ use std::path::Path;
 
 /// A single transformation operation. The atom that gets committed,
 /// branched, and rebased.
+/// Join key specification: same-named column on both sides (`on = "Account"`),
+/// or different names (`on = { left = "Cust/Vendor", right = "Vendor ID" }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JoinKey {
+    /// Same column name on both tables.
+    Single(String),
+    /// Different column names: left table uses `left`, right table uses `right`.
+    Paired { left: String, right: String },
+}
+
 /// A single aggregation specification for group-by.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggregationSpec {
@@ -44,6 +55,20 @@ pub enum Step {
         #[serde(default)]
         aggregations: Option<Vec<AggregationSpec>>,
     },
+
+    /// Join the current table with another table (file or pipeline output).
+    Join {
+        /// Path to CSV file, or `@pipeline-name` for pipeline chaining.
+        table: String,
+        /// Join key(s): single column name or left/right pairs.
+        on: Vec<JoinKey>,
+        /// Join type: "inner", "left", "right", "full". Defaults to "inner".
+        #[serde(default = "default_join_how")]
+        how: String,
+        /// Optional prefix for columns from the right table (avoids name collisions).
+        #[serde(default)]
+        prefix: Option<String>,
+    },
     /// Rename a column.
     RenameColumn {
         from: String,
@@ -76,6 +101,10 @@ pub struct Pipeline {
     #[serde(default)]
     pub output: Option<String>,
     pub steps: Vec<Step>,
+}
+
+fn default_join_how() -> String {
+    "inner".to_string()
 }
 
 impl Pipeline {
